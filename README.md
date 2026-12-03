@@ -38,7 +38,7 @@ git clone https://github.com/fuderis/osy-music.git music
 
 ```bash
 cd ..
-make install-agent name=music
+make install-agent music
 ```
 
 or install all agents located in the `agents/` folder at once:
