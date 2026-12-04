@@ -9,7 +9,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 24);
+/// Timeout of ONE yt-dlp command. Playlists are split into small commands (see `CHUNK_SIZE`),
+/// so this only has to cover a single track / chunk, not a whole album.
+pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(60 * 15);
+/// Timeout of the quick playlist listing command.
+const LIST_TIMEOUT: Duration = Duration::from_secs(60 * 3);
+/// Tracks per yt-dlp command. 1 = every track is its own command: finest progress and retries.
+/// Raise it (e.g. 3-5) if every command needs a manual confirmation and that gets tedious.
+pub const CHUNK_SIZE: usize = 1;
+/// Attempts per command before giving up on a chunk (timeouts and transient errors only).
+pub const MAX_ATTEMPTS: u32 = 3;
+/// A saved manifest older than this is ignored and the playlist is listed again.
+const MANIFEST_MAX_AGE_SECS: u64 = 60 * 60 * 24 * 7;
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 10);
@@ -276,13 +287,31 @@ fn quote(s: &str) -> String {
     }
 }
 
+/// Normalizes an optional intermediate folder placed between `{service}` and `artist/album/...`.
+pub fn sanitize_folder(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let parts: Vec<String> = raw
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .map(|s| s.replace('%', "%%"))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
 /// Output template relative to `-P`; `/` is handled by yt-dlp on every platform.
-///
-/// Known single/playlist cases use explicit templates. When it is not known in advance
-/// whether the link is a playlist, the template adapts at runtime with yt-dlp's
-/// `%(field&replacement|default)s` syntax (the playlist folder and the track number
-/// appear only for playlist items).
-fn output_template(link: &Link, audio: bool) -> String {
+/// Layout: `{service}/{folder}/artist/album/songs...` (when `folder` is provided)
+/// or `{service}/artist/album/songs...`.
+fn output_template(link: &Link, audio: bool, folder: Option<&str>) -> String {
+    let service_dir = match folder.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => format!("{}/{}", link.folder, f.trim_matches(['/', '\\'])),
+        None => link.folder.clone(),
+    };
+
     let body = match (audio, link.playlist) {
         // Artist/Track.ext
         (true, Some(false)) => "%(artists.0,artist,uploader)s/%(title)s.%(ext)s",
@@ -304,15 +333,20 @@ fn output_template(link: &Link, audio: bool) -> String {
         }
     };
 
-    format!("{}/{}", link.folder, body)
+    format!("{service_dir}/{body}")
 }
 
+/// `items` limits a playlist download to the given items (`--playlist-items`, e.g. `"3"` or
+/// `"3,5,6"`); the playlist context (folder, track number) stays intact because yt-dlp still
+/// sees the whole playlist.
 pub fn build_download_cmd(
     link: &Link,
     audio: bool,
     format: &str,
     dir: &PathBuf,
+    folder: Option<&str>,
     embed_thumbnail: bool,
+    items: Option<&str>,
 ) -> String {
     let mut args: Vec<String> = vec![
         "yt-dlp".into(),
@@ -321,10 +355,11 @@ pub fn build_download_cmd(
         "-P".into(),
         quote(&dir.display().to_string()),
         "-o".into(),
-        quote(&output_template(link, audio)),
-        // Print the final file paths so they can be reported back.
+        quote(&output_template(link, audio, folder)),
+        // Print `<playlist index>\t<final file path>` so results can be mapped back to
+        // manifest entries (index is 0 outside of playlists). See `parse_saved`.
         "--print".into(),
-        quote("after_move:filepath"),
+        quote("after_move:%(playlist_index|0)s\t%(filepath)s"),
     ];
 
     if cfg!(windows) {
@@ -335,6 +370,10 @@ pub fn build_download_cmd(
         Some(true) => args.push("--yes-playlist".into()),
         Some(false) => args.push("--no-playlist".into()),
         None => {}
+    }
+
+    if let Some(spec) = items {
+        args.extend(["--playlist-items".into(), quote(spec)]);
     }
 
     if audio {
@@ -357,6 +396,41 @@ pub fn build_download_cmd(
 
     args.push(quote(&link.url));
     args.join(" ")
+}
+
+/// Quick command that only lists the items of a link (no download): one
+/// `<id>\t<title>` line per entry, in playlist order.
+pub fn build_list_cmd(link: &Link) -> String {
+    let mut args: Vec<String> = vec![
+        "yt-dlp".into(),
+        "--flat-playlist".into(),
+        "--no-warnings".into(),
+        "--ignore-errors".into(),
+        "--print".into(),
+        quote("%(id)s\t%(title)s"),
+    ];
+
+    match link.playlist {
+        Some(true) => args.push("--yes-playlist".into()),
+        Some(false) => args.push("--no-playlist".into()),
+        None => {}
+    }
+
+    args.push(quote(&link.url));
+    args.join(" ")
+}
+
+/// Parses the lines printed by `build_download_cmd`: `(playlist index or 0, file path)`.
+pub fn parse_saved(stdout: &str) -> Vec<(usize, String)> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.split_once('\t') {
+            Some((index, path)) => (index.trim().parse().unwrap_or(0), path.trim().to_string()),
+            None => (0, l.to_string()),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +505,31 @@ pub fn looks_broken(stderr: &str) -> bool {
     ]
     .iter()
     .any(|pattern| err.contains(pattern))
+}
+
+/// Does the failure look temporary (network hiccup, rate limit, server error) so that
+/// retrying the same command makes sense? An empty stderr counts as temporary, too.
+/// Permanent problems (private or removed video, unsupported link) are not retried.
+pub fn looks_transient(stderr: &str) -> bool {
+    let err = stderr.to_lowercase();
+    err.trim().is_empty()
+        || [
+            "timed out",
+            "timeout",
+            "connection",
+            "temporar",
+            "reset by peer",
+            "network",
+            "http error 5",
+            "http error 429",
+            "too many requests",
+            "unable to download",
+            "incompleteread",
+            "ssl",
+            "eof occurred",
+        ]
+        .iter()
+        .any(|pattern| err.contains(pattern))
 }
 
 // ---------------------------------------------------------------------------
@@ -864,4 +963,294 @@ pub async fn update_ytdlp(tx: &Sender<Bytes>) -> Result<UpdateOutcome> {
         tail(&first.stderr, 1),
         tail(&second.stderr, 2)
     )))
+}
+
+// ---------------------------------------------------------------------------
+// Download manifest (resumable playlists)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Todo,
+    Done,
+    Failed,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Todo => "todo",
+            Status::Done => "done",
+            Status::Failed => "failed",
+        }
+    }
+
+    fn parse(s: &str) -> Status {
+        match s {
+            "done" => Status::Done,
+            "failed" => Status::Failed,
+            _ => Status::Todo,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    /// 1-based position in the playlist (matches `--playlist-items`).
+    pub index: usize,
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    /// Saved file (empty if yt-dlp found it already downloaded).
+    pub file: String,
+}
+
+/// Plain-text list of everything a playlist download consists of and what is already done.
+/// Stored in the cache folder, one line per item: `status \t index \t id \t file \t title`.
+/// It is rewritten after every finished item, so a restart or a repeated request
+/// continues exactly where the previous run stopped.
+pub struct Manifest {
+    path: PathBuf,
+    pub url: String,
+    pub entries: Vec<Entry>,
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in s.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Tabs and line breaks would break the line format.
+fn one_line(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
+fn file_age_secs(path: &PathBuf) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(u64::MAX)
+}
+
+impl Manifest {
+    fn path_for(link: &Link, audio: bool, format: &str) -> PathBuf {
+        let key = format!(
+            "{:016x}",
+            fnv1a(&format!("{}|{}|{}", link.url, audio, format))
+        );
+        path!("$cache$/downloads/{}.tsv", key).into()
+    }
+
+    fn load(path: PathBuf) -> Option<Manifest> {
+        let text = std::fs::read_to_string(&path).ok()?;
+        let mut url = None;
+        let mut entries = Vec::new();
+
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("#url\t") {
+                url = Some(rest.to_string());
+                continue;
+            }
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+
+            let mut parts = line.splitn(5, '\t');
+            let status = Status::parse(parts.next()?);
+            let index: usize = parts.next()?.parse().ok()?;
+            let id = parts.next()?.to_string();
+            let file = parts.next()?.to_string();
+            let title = parts.next().unwrap_or("").to_string();
+            entries.push(Entry {
+                index,
+                id,
+                title,
+                status,
+                file,
+            });
+        }
+
+        Some(Manifest {
+            path,
+            url: url?,
+            entries,
+        })
+    }
+
+    /// Builds a manifest from the output of `build_list_cmd` (`<id>\t<title>` per line).
+    fn from_listing(path: PathBuf, url: &str, stdout: &str) -> Manifest {
+        let entries = stdout
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .enumerate()
+            .map(|(i, line)| {
+                let (id, title) = line.split_once('\t').unwrap_or((line, ""));
+                Entry {
+                    index: i + 1,
+                    id: id.trim().to_string(),
+                    title: title.trim().to_string(),
+                    status: Status::Todo,
+                    file: String::new(),
+                }
+            })
+            .collect();
+
+        Manifest {
+            path,
+            url: url.to_string(),
+            entries,
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut out = format!("#url\t{}\n", one_line(&self.url));
+        for e in &self.entries {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                e.status.as_str(),
+                e.index,
+                one_line(&e.id),
+                one_line(&e.file),
+                one_line(&e.title)
+            ));
+        }
+
+        // Write to a temporary file first, so a crash never leaves a half-written manifest.
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, &self.path)
+    }
+
+    /// Saves the manifest; a failure only costs resumability, so it is just logged.
+    pub fn persist(&self) {
+        if let Err(e) = self.save() {
+            warn!("Failed to save the download manifest {:?}: {e}", self.path);
+        }
+    }
+
+    /// Items that still have to be downloaded (not done yet, including earlier failures).
+    pub fn pending(&self) -> Vec<usize> {
+        self.entries
+            .iter()
+            .filter(|e| e.status != Status::Done)
+            .map(|e| e.index)
+            .collect()
+    }
+
+    /// `(done, total)`.
+    pub fn counts(&self) -> (usize, usize) {
+        let done = self
+            .entries
+            .iter()
+            .filter(|e| e.status == Status::Done)
+            .count();
+        (done, self.entries.len())
+    }
+
+    pub fn title(&self, index: usize) -> &str {
+        self.entries
+            .iter()
+            .find(|e| e.index == index)
+            .map(|e| e.title.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn mark_done(&mut self, index: usize, file: &str) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.index == index) {
+            e.status = Status::Done;
+            e.file = file.to_string();
+        }
+    }
+
+    pub fn mark_failed(&mut self, index: usize) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.index == index) {
+            e.status = Status::Failed;
+        }
+    }
+
+    /// Deletes the manifest (everything is downloaded).
+    pub fn remove(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub struct Prepared {
+    pub manifest: Manifest,
+    /// Continues an earlier run instead of listing the playlist again.
+    pub resumed: bool,
+}
+
+/// Resumes a saved manifest for this request, or lists the link and creates a new one.
+///
+/// Returns `None` when the link is a single item (or listing failed): the caller then
+/// downloads it with one plain command.
+pub async fn prepare_manifest(
+    tx: &Sender<Bytes>,
+    link: &Link,
+    audio: bool,
+    format: &str,
+) -> Result<Option<Prepared>> {
+    let path = Manifest::path_for(link, audio, format);
+
+    // 1. Resume an unfinished run.
+    if let Some(manifest) = Manifest::load(path.clone()) {
+        let fresh = file_age_secs(&path) < MANIFEST_MAX_AGE_SECS;
+        if fresh && manifest.url == link.url && !manifest.pending().is_empty() {
+            let (done, total) = manifest.counts();
+            info!("Resuming an unfinished download: {done}/{total} done, manifest {path:?}");
+            return Ok(Some(Prepared {
+                manifest,
+                resumed: true,
+            }));
+        }
+    }
+
+    // 2. List the items (fast, nothing is downloaded).
+    let cmd = build_list_cmd(link);
+    info!("Listing items: {cmd}");
+    let outcome = Dialog::confirmed_script(tx, cmd, LIST_TIMEOUT)
+        .await
+        .inspect_err(|e| error!("Failed to run the listing command: {e:?}"))?;
+
+    let Some(result) = outcome else {
+        warn!("Listing was not confirmed or timed out, downloading without a manifest");
+        return Ok(None);
+    };
+
+    let manifest = Manifest::from_listing(path, &link.url, &result.stdout);
+    info!(
+        "Listing finished: success={}, exit_code={}, items={}",
+        result.success,
+        result.exit_code,
+        manifest.entries.len()
+    );
+
+    if manifest.entries.is_empty() {
+        warn!(
+            "Listing returned no items, downloading without a manifest. stderr:\n{}",
+            tail(&result.stderr, 3)
+        );
+        return Ok(None);
+    }
+    if manifest.entries.len() == 1 && link.playlist != Some(true) {
+        info!("Single item, no manifest needed");
+        return Ok(None);
+    }
+
+    manifest.persist();
+    Ok(Some(Prepared {
+        manifest,
+        resumed: false,
+    }))
 }

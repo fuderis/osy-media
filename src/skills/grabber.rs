@@ -6,7 +6,10 @@ use crate::{
 use anylm::Schema;
 use std::path::PathBuf;
 
-const PREVIEW_LIMIT: usize = 30;
+/// Stop a playlist after this many items in a row failed completely
+/// (most likely the network is down). Run the same request again to resume.
+const MAX_CONSECUTIVE_FAILURES: usize = 2;
+const STAGE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Deserialize, Schema)]
 pub struct DownloadAction {
@@ -21,22 +24,40 @@ pub struct DownloadAction {
     /// Audio format: `best` (default, original stream without re-encoding).
     #[schema(variants("best", "flac", "wav", "alac", "opus", "m4a", "aac", "vorbis", "mp3"))]
     pub audio_format: Option<String>,
+    /// Intermediate folder placed between the service folder and artist/album/track:
+    /// `$music/{service}/{folder}/artist/album/songs...`.
+    pub folder: Option<String>,
 }
 
-#[log()]
+struct ChunkOutcome {
+    /// `(playlist index or 0, file path)` printed by yt-dlp.
+    saved: Vec<(usize, String)>,
+    /// yt-dlp exited with code 0 (every requested item is fine).
+    success: bool,
+    exit_code: i16,
+    stderr: String,
+    /// The last attempt got no result (not confirmed or timed out).
+    timed_out: bool,
+    /// Notes for the final message (each starts with a blank line).
+    notes: Vec<String>,
+}
+
+#[log(url = %query.payload.url, folder = %query.payload.folder.clone().unwrap_or_default())]
 pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>) -> Result<()> {
     let ToolQuery { payload, .. } = query;
 
     info!(
-        "Requested: url={:?}, audio_only={:?}, audio_format={:?}",
-        payload.url, payload.audio_only, payload.audio_format
+        "Requested: url={:?}, audio_only={:?}, audio_format={:?}, folder={:?}",
+        payload.url, payload.audio_only, payload.audio_format, payload.folder
     );
 
     let link = match ytdlp::parse_link(&payload.url) {
         Ok(link) => link,
         Err(msg) => {
             warn!("Rejected link: {msg}");
-            return reply(&tx, msg).await;
+            info!("{msg}");
+            tx.send(Event::Answer(msg).into()).await?;
+            return Ok(());
         }
     };
     info!(
@@ -51,14 +72,13 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
         .to_ascii_lowercase();
     if !ytdlp::AUDIO_FORMATS.contains(&format.as_str()) {
         warn!("Unsupported audio format `{format}`");
-        return reply(
-            &tx,
-            format!(
-                "Unsupported audio format `{format}`. Available: {}.",
-                ytdlp::AUDIO_FORMATS.join(", ")
-            ),
-        )
-        .await;
+        let msg = format!(
+            "Unsupported audio format `{format}`. Available: {}.",
+            ytdlp::AUDIO_FORMATS.join(", ")
+        );
+        info!("{msg}");
+        tx.send(Event::Answer(msg).into()).await?;
+        return Ok(());
     }
 
     let audio = payload.audio_only.unwrap_or(link.audio);
@@ -67,14 +87,14 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
     } else {
         path!("$videos/").into()
     };
+    let sub_folder = ytdlp::sanitize_folder(payload.folder.as_deref());
     info!(
-        "mode={}, audio_format={format}, target_dir={}",
+        "mode={}, audio_format={format}, target_dir={}, sub_folder={:?}",
         if audio { "audio" } else { "video" },
-        dir.display()
+        dir.display(),
+        sub_folder
     );
 
-    // Make sure yt-dlp, ffmpeg (and mutagen for cover art in opus/ogg/flac) are present,
-    // installing whatever is missing.
     let mut want = ytdlp::TOOL_YTDLP | ytdlp::TOOL_FFMPEG;
     if audio && format != "wav" && ytdlp::needs_mutagen(&format) {
         want |= ytdlp::TOOL_MUTAGEN;
@@ -82,7 +102,7 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
     let tools = ytdlp::ensure_tools(&tx, want).await?;
 
     if tools.available & ytdlp::TOOL_YTDLP == 0 {
-        error!("yt-dlp is not available and could not be installed");
+        error!("yt-dlp is not available and could not be installed automatically");
         let msg = format!(
             "yt-dlp is not installed and could not be installed automatically.{}",
             ytdlp::tool_hint(127, "yt-dlp: command not found")
@@ -90,182 +110,363 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
         return Err(Error::Custom(msg).into());
     }
 
-    let mut install_note = String::new();
+    let mut notes: Vec<String> = Vec::new();
     if tools.installed != 0 {
-        install_note = format!(
+        let mut note = format!(
             "\n\nInstalled automatically: {}.",
             ytdlp::tool_names(tools.installed)
         );
         if cfg!(windows) {
-            install_note.push_str(
+            note.push_str(
                 " If a command is still not found, restart the app so it picks up the new PATH.",
             );
         }
+        notes.push(note);
     }
 
-    // Without mutagen still download, just without cover art.
     let embed_thumbnail =
         want & ytdlp::TOOL_MUTAGEN == 0 || tools.available & ytdlp::TOOL_MUTAGEN != 0;
-    let mut cover_note = String::new();
     if !embed_thumbnail {
-        cover_note = format!(
+        notes.push(format!(
             "\n\nCover art was not embedded: `mutagen` is missing and could not be installed automatically.{}",
             ytdlp::MUTAGEN_HINT
-        );
+        ));
         warn!("Continuing without --embed-thumbnail");
     }
 
-    let cmd = ytdlp::build_download_cmd(&link, audio, &format, &dir, embed_thumbnail);
-
-    // Download. If nothing was saved and the error looks like a broken/outdated yt-dlp,
-    // update it automatically and retry once.
-    let mut update_note = String::new();
-    let mut attempt = 0;
-    let result = loop {
-        attempt += 1;
-        info!(
-            "Running (attempt {attempt}, timeout {:?}): {cmd}",
-            ytdlp::DOWNLOAD_TIMEOUT
-        );
-
-        let outcome = Dialog::confirmed_script(&tx, cmd.clone(), ytdlp::DOWNLOAD_TIMEOUT)
-            .await
-            .inspect_err(|e| error!("Failed to run script: {e:?}"))?;
-
-        let Some(result) = outcome else {
-            error!("No result (command was not confirmed or timed out)");
-            return Err(Error::OperationTimeout.into());
-        };
-
-        let nothing_saved = saved_files(&result.stdout).is_empty();
-        if attempt == 1 && !result.success && nothing_saved && ytdlp::looks_broken(&result.stderr) {
-            warn!(
-                "Download failed in a way an update may fix (exit code {}):\n{}",
-                result.exit_code,
-                ytdlp::tail(&result.stderr, 5)
-            );
-
-            match ytdlp::update_ytdlp(&tx).await? {
-                UpdateOutcome::Updated => {
-                    info!("yt-dlp updated, retrying the download");
-                    update_note = "\n\nyt-dlp was updated automatically after a failed attempt and the download was retried.".to_string();
-                    continue;
-                }
-                UpdateOutcome::AlreadyLatest => {
-                    update_note = "\n\nyt-dlp is already up to date, so the failure is likely caused by the site itself or by access restrictions.".to_string();
-                }
-                UpdateOutcome::Skipped => {
-                    update_note =
-                        "\n\nyt-dlp was already updated recently, not updating again.".to_string();
-                }
-                UpdateOutcome::Failed(reason) => {
-                    update_note = format!("\n\nAutomatic yt-dlp update failed: {reason}");
-                }
-            }
-        }
-
-        break result;
+    let prepared = if link.playlist == Some(false) {
+        None
+    } else {
+        ytdlp::prepare_manifest(&tx, &link, audio, &format).await?
     };
 
-    let files = saved_files(&result.stdout);
+    let mut files: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut total: Option<usize> = None;
+    let mut resumable = false;
+    let mut last_stderr = String::new();
+    let mut last_exit: i16 = 0;
+    let mut single_ok = true;
+    let mut timed_out = false;
 
-    info!(
-        "yt-dlp finished: success={}, exit_code={}, files={}, stdout_bytes={}, stderr_bytes={}",
-        result.success,
-        result.exit_code,
-        files.len(),
-        result.stdout.len(),
-        result.stderr.len()
-    );
-
-    if !result.success {
-        error!(
-            "yt-dlp failed (exit code {}), {} file(s) saved. stderr tail:\n{}",
-            result.exit_code,
-            files.len(),
-            ytdlp::tail(&result.stderr, 10)
-        );
-        if files.is_empty() {
-            let msg = format!(
-                "Download failed (exit code {}), nothing was saved.\n{}{}{}{}",
-                result.exit_code,
-                ytdlp::tail(&result.stderr, 5),
-                ytdlp::tool_hint(result.exit_code, &result.stderr),
-                install_note,
-                update_note,
+    match prepared {
+        // --- One plain command -------------------------------------------------------
+        None => {
+            let cmd = ytdlp::build_download_cmd(
+                &link,
+                audio,
+                &format,
+                &dir,
+                sub_folder.as_deref(),
+                embed_thumbnail,
+                None,
             );
-            return Err(Error::Custom(msg).into());
+            let out = run_chunk(&tx, &cmd).await?;
+
+            files.extend(out.saved.iter().map(|(_, path)| path.clone()));
+            single_ok = out.success;
+            timed_out = out.timed_out;
+            last_stderr = out.stderr;
+            last_exit = out.exit_code;
+            notes.extend(out.notes);
         }
 
-        // Files exist: typically a post-processing problem (cover art, metadata)
-        // or a few unavailable items in a playlist. Report it, but don't fail.
+        // --- Playlist / album: item by item ------------------------------------------
+        Some(prepared) => {
+            let mut manifest = prepared.manifest;
+            let (done_before, count) = manifest.counts();
+            total = Some(count);
+
+            let intro = if prepared.resumed {
+                format!(
+                    "Resuming: {done_before}/{count} already done, {} left.",
+                    count - done_before
+                )
+            } else {
+                format!("Found {count} item(s), downloading one by one.")
+            };
+            tx.send(Event::Thinking(intro).into()).await?;
+            tokio::time::sleep(STAGE_DELAY).await;
+
+            let mut consecutive_failures = 0usize;
+            let pending = manifest.pending();
+
+            for chunk in pending.chunks(ytdlp::CHUNK_SIZE) {
+                let mut remaining: Vec<usize> = chunk.to_vec();
+
+                while !remaining.is_empty() {
+                    let spec = remaining
+                        .iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let cmd = ytdlp::build_download_cmd(
+                        &link,
+                        audio,
+                        &format,
+                        &dir,
+                        sub_folder.as_deref(),
+                        embed_thumbnail,
+                        Some(&spec),
+                    );
+                    let out = run_chunk(&tx, &cmd).await?;
+                    for note in out.notes {
+                        add_note(&mut notes, note);
+                    }
+
+                    let mut progressed = false;
+                    for (index, path) in &out.saved {
+                        let index = if *index == 0 && remaining.len() == 1 {
+                            remaining[0]
+                        } else {
+                            *index
+                        };
+                        if !remaining.contains(&index) {
+                            continue;
+                        }
+
+                        manifest.mark_done(index, path);
+                        remaining.retain(|i| *i != index);
+                        files.push(path.clone());
+                        progressed = true;
+
+                        let (done, count) = manifest.counts();
+                        let stage = format!("[{done}/{count}] {}", manifest.title(index));
+                        info!("{stage}");
+                        tx.send(Event::Thinking(stage).into()).await?;
+                        tokio::time::sleep(STAGE_DELAY).await;
+                    }
+
+                    if out.success {
+                        for index in std::mem::take(&mut remaining) {
+                            info!(
+                                "Item {index} reported no file (already downloaded?), marking done"
+                            );
+                            manifest.mark_done(index, "");
+                        }
+                        progressed = true;
+                    }
+
+                    manifest.persist();
+
+                    if !progressed {
+                        last_stderr = out.stderr;
+                        last_exit = out.exit_code;
+                        timed_out = out.timed_out;
+                        break;
+                    }
+                }
+
+                if remaining.is_empty() {
+                    consecutive_failures = 0;
+                    continue;
+                }
+
+                for index in &remaining {
+                    manifest.mark_failed(*index);
+                    failed.push(format!("#{index} {}", manifest.title(*index)));
+                }
+                manifest.persist();
+
+                consecutive_failures += 1;
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                    warn!("{consecutive_failures} items in a row failed, stopping");
+                    break;
+                }
+            }
+
+            let (done, count) = manifest.counts();
+            if done == count {
+                manifest.remove();
+            } else {
+                resumable = true;
+                info!("{done}/{count} done, manifest kept for resuming");
+            }
+        }
+    }
+
+    // --- Summary statistics only in Answer ---------------------------------------
+    info!(
+        "Finished: files={}, failed={}, total={:?}, single_ok={single_ok}, timed_out={timed_out}",
+        files.len(),
+        failed.len(),
+        total
+    );
+
+    let resume_hint = if resumable {
+        "\n\nThe progress is saved: repeat the same request to continue from where it stopped."
+    } else {
+        ""
+    };
+
+    if files.is_empty() && (!failed.is_empty() || (total.is_none() && !single_ok)) {
+        let reason = if timed_out {
+            "the download timed out".to_string()
+        } else {
+            format!("exit code {last_exit}")
+        };
+        let msg = format!(
+            "Download failed ({reason}), nothing was saved.\n{}{}{}{}",
+            ytdlp::tail(&last_stderr, 5),
+            ytdlp::tool_hint(last_exit, &last_stderr),
+            notes.concat(),
+            resume_hint,
+        );
+        error!("{msg}");
+        return Err(Error::Custom(msg).into());
+    }
+
+    let kind = if audio { "audio" } else { "video" };
+    let mut msg = match total {
+        Some(total) => format!(
+            "Completed: {} of {total} {kind} item(s) saved to `{}`.",
+            files.len(),
+            dir.display()
+        ),
+        None => format!(
+            "Completed: {} {kind} file(s) saved to `{}`.",
+            files.len(),
+            dir.display()
+        ),
+    };
+
+    if !failed.is_empty() {
+        msg.push_str(&format!(" Failed: {}.", failed.len()));
+    }
+
+    if !single_ok && !files.is_empty() {
         warn!(
             "Partial success, {} file(s) saved despite errors",
             files.len()
         );
-    } else if !result.stderr.trim().is_empty() {
-        // yt-dlp prints non-fatal warnings to stderr even on success.
-        warn!("yt-dlp warnings:\n{}", ytdlp::tail(&result.stderr, 10));
+        msg.push_str(&format!(
+            "\n\nyt-dlp reported errors (exit code {last_exit}):\n{}{}",
+            ytdlp::tail(&last_stderr, 5),
+            ytdlp::tool_hint(last_exit, &last_stderr),
+        ));
     }
 
-    for file in files.iter().take(PREVIEW_LIMIT) {
-        info!("Saved {file}");
-    }
-    if files.is_empty() {
-        warn!("Succeeded but yt-dlp reported no file paths");
-    }
+    msg.push_str(&notes.concat());
+    msg.push_str(resume_hint);
 
-    let kind = if audio { "audio" } else { "video" };
-    let msg = if files.is_empty() {
-        format!("Done ({kind}). Files are in `{}`.", dir.display())
-    } else {
-        let preview: Vec<_> = files
-            .iter()
-            .take(PREVIEW_LIMIT)
-            .map(|f| format!("- {f}"))
-            .collect();
-        let extra = files.len().saturating_sub(PREVIEW_LIMIT);
-        let extra_msg = if extra > 0 {
-            format!("\n...and {extra} more files.")
-        } else {
-            String::new()
-        };
-        format!(
-            "Downloaded {} {kind} file(s) to `{}`:\n{}{}",
-            files.len(),
-            dir.display(),
-            preview.join("\n"),
-            extra_msg
-        )
-    };
-
-    let msg = if result.success {
-        msg
-    } else {
-        format!(
-            "{msg}\n\nyt-dlp reported errors (exit code {}):\n{}{}",
-            result.exit_code,
-            ytdlp::tail(&result.stderr, 5),
-            ytdlp::tool_hint(result.exit_code, &result.stderr),
-        )
-    };
-
-    let msg = format!("{msg}{install_note}{update_note}{cover_note}");
-
-    reply(&tx, msg).await
-}
-
-async fn reply(tx: &Sender<Bytes>, msg: String) -> Result<()> {
     info!("{msg}");
     tx.send(Event::Answer(msg).into()).await?;
     Ok(())
 }
 
-/// File paths printed by `--print after_move:filepath`.
-fn saved_files(stdout: &str) -> Vec<&str> {
-    stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect()
+/// Runs one yt-dlp command. Timeouts and temporary errors are retried (up to
+/// `MAX_ATTEMPTS`); if the error looks like a broken/outdated yt-dlp, it is updated once
+/// and the command is repeated. Returns as soon as something was saved, so the caller
+/// can record the progress.
+async fn run_chunk(tx: &Sender<Bytes>, cmd: &str) -> Result<ChunkOutcome> {
+    let mut notes: Vec<String> = Vec::new();
+    let mut tried_update = false;
+    let mut attempt = 0u32;
+
+    loop {
+        attempt += 1;
+        info!(
+            "Running (attempt {attempt}/{}, timeout {:?}): {cmd}",
+            ytdlp::MAX_ATTEMPTS,
+            ytdlp::CHUNK_TIMEOUT
+        );
+
+        let outcome = Dialog::confirmed_script(tx, cmd.to_string(), ytdlp::CHUNK_TIMEOUT)
+            .await
+            .inspect_err(|e| error!("Failed to run script: {e:?}"))?;
+
+        let Some(result) = outcome else {
+            warn!("No result (command was not confirmed or timed out)");
+            if attempt >= ytdlp::MAX_ATTEMPTS {
+                return Ok(ChunkOutcome {
+                    saved: Vec::new(),
+                    success: false,
+                    exit_code: -1,
+                    stderr: String::new(),
+                    timed_out: true,
+                    notes,
+                });
+            }
+            backoff(attempt).await;
+            continue;
+        };
+
+        let saved = ytdlp::parse_saved(&result.stdout);
+        info!(
+            "yt-dlp finished: success={}, exit_code={}, files={}, stderr_bytes={}",
+            result.success,
+            result.exit_code,
+            saved.len(),
+            result.stderr.len()
+        );
+
+        if result.success || !saved.is_empty() {
+            return Ok(ChunkOutcome {
+                saved,
+                success: result.success,
+                exit_code: result.exit_code,
+                stderr: result.stderr,
+                timed_out: false,
+                notes,
+            });
+        }
+
+        // Failed and nothing saved.
+        error!(
+            "yt-dlp failed (exit code {}), nothing saved. stderr tail:\n{}",
+            result.exit_code,
+            ytdlp::tail(&result.stderr, 10)
+        );
+
+        if !tried_update && ytdlp::looks_broken(&result.stderr) {
+            tried_update = true;
+            match ytdlp::update_ytdlp(tx).await? {
+                UpdateOutcome::Updated => {
+                    info!("yt-dlp updated, repeating the command");
+                    add_note(
+                        &mut notes,
+                        "\n\nyt-dlp was updated automatically after a failed attempt and the download was retried.".to_string(),
+                    );
+                    continue;
+                }
+                UpdateOutcome::AlreadyLatest => add_note(
+                    &mut notes,
+                    "\n\nyt-dlp is already up to date, so the failure is likely caused by the site itself or by access restrictions.".to_string(),
+                ),
+                UpdateOutcome::Skipped => add_note(
+                    &mut notes,
+                    "\n\nyt-dlp was already updated recently, not updating again.".to_string(),
+                ),
+                UpdateOutcome::Failed(reason) => add_note(
+                    &mut notes,
+                    format!("\n\nAutomatic yt-dlp update failed: {reason}"),
+                ),
+            }
+        }
+
+        // Permanent problems (private/removed video, unsupported link) are not retried.
+        if !ytdlp::looks_transient(&result.stderr) || attempt >= ytdlp::MAX_ATTEMPTS {
+            return Ok(ChunkOutcome {
+                saved,
+                success: false,
+                exit_code: result.exit_code,
+                stderr: result.stderr,
+                timed_out: false,
+                notes,
+            });
+        }
+
+        warn!("Temporary failure, retrying after a pause");
+        backoff(attempt).await;
+    }
+}
+
+fn add_note(notes: &mut Vec<String>, note: String) {
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+async fn backoff(attempt: u32) {
+    tokio::time::sleep(Duration::from_secs(5 * attempt as u64)).await;
 }
