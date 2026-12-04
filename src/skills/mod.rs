@@ -1,5 +1,5 @@
+pub mod grabber;
 pub mod music;
-pub mod youtube;
 
 use crate::prelude::*;
 
@@ -29,20 +29,18 @@ pub enum SkillKind {
     )]
     Music,
 
-    /// Downloads media from YouTube and YouTube Music (videos, tracks, playlists, albums) and keeps yt-dlp up to date.
+    /// Downloads video and audio from online services (YouTube, SoundCloud, Bandcamp, Vimeo, Twitch, VK video, etc.): single videos/tracks, playlists and albums.
     #[skill(
-        prompt = "music.youtube.com links are downloaded as audio into the music folder, www.youtube.com / youtu.be links as video into the videos folder. \
-        Use `audio_only` only when the user explicitly asks for audio from a regular YouTube link (or video from a music link). \
-        YouTube provides no true lossless audio: keep `audio_format` as `best` (original stream, no re-encoding) unless the user asks for a specific format such as flac or mp3. \
-        Use `update` when downloads fail unexpectedly or the user asks to update yt-dlp."
+        prompt = "Audio is saved into the music folder, video into the videos folder. \
+        By default music services (YouTube Music, SoundCloud, Bandcamp, Mixcloud) are downloaded as audio and everything else as video. \
+        Use `audio_only` only when the user explicitly asks for audio from a video link (or video from a music link). \
+        Streaming services provide no true lossless audio: keep `audio_format` as `best` (original stream, no re-encoding) unless the user asks for a specific format such as flac or mp3. \
+        yt-dlp, ffmpeg and yt-dlp updates are handled automatically, never ask the user to install or update anything. \
+        DRM-protected services (Spotify, Apple Music, Yandex Music, ...) are not supported."
     )]
     #[tool(
         name = "download",
-        description = "Downloads a YouTube / YouTube Music video, track, playlist or album. Accepts full and short (youtu.be) links."
+        description = "Downloads a video, track, playlist or album from a link (YouTube, YouTube Music, SoundCloud, Bandcamp, Vimeo, Twitch, VK video and other sites supported by yt-dlp). Accepts full and short links."
     )]
-    #[tool(
-        name = "update",
-        description = "Updates the yt-dlp downloader to the latest version (stable by default, optionally nightly/master)."
-    )]
-    Youtube,
+    Grabber,
 }

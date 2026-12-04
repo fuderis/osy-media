@@ -1,0 +1,867 @@
+//! yt-dlp helpers shared by the downloader skill:
+//! link parsing (service registry), command building, tool check/auto-install
+//! (yt-dlp, ffmpeg, mutagen) and automatic yt-dlp updates.
+
+use crate::prelude::*;
+
+use std::{
+    sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 24);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60 * 5);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 10);
+
+/// Minimal pause between automatic update attempts, so a persistently failing link
+/// does not trigger an update prompt on every try.
+const UPDATE_COOLDOWN_SECS: u64 = 60 * 60;
+
+/// `best` = original stream without re-encoding (no extra quality loss).
+/// `flac`/`wav`/`alac` re-pack the same lossy source into a lossless container:
+/// the quality does not improve, but the file is several times larger.
+pub const AUDIO_FORMATS: &[&str] = &[
+    "best", "flac", "wav", "alac", "opus", "m4a", "aac", "vorbis", "mp3",
+];
+
+// ---------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parser {
+    /// Links are validated and rebuilt from IDs (video / playlist / album detection).
+    YouTube,
+    /// Link is only validated and passed to yt-dlp as is.
+    Generic,
+}
+
+struct ServiceDef {
+    /// Name of the top-level folder (`~/Music/<name>/...`).
+    name: &'static str,
+    /// Hosts of the service; subdomains match as well.
+    hosts: &'static [&'static str],
+    /// Download as audio by default (music services) or as video.
+    audio: bool,
+    parser: Parser,
+}
+
+/// Known services. To add one, append an entry here: nothing else has to change.
+/// Any other site that yt-dlp supports works too (generic fallback, see `parse_link`).
+const SERVICES: &[ServiceDef] = &[
+    ServiceDef {
+        name: "YouTube",
+        hosts: &["youtube.com", "youtu.be"],
+        audio: false, // music.youtube.com is switched to audio in `parse_youtube`
+        parser: Parser::YouTube,
+    },
+    ServiceDef {
+        name: "SoundCloud",
+        hosts: &["soundcloud.com"],
+        audio: true,
+        parser: Parser::Generic,
+    },
+    ServiceDef {
+        name: "Bandcamp",
+        hosts: &["bandcamp.com"],
+        audio: true,
+        parser: Parser::Generic,
+    },
+    ServiceDef {
+        name: "Mixcloud",
+        hosts: &["mixcloud.com"],
+        audio: true,
+        parser: Parser::Generic,
+    },
+    ServiceDef {
+        name: "Vimeo",
+        hosts: &["vimeo.com"],
+        audio: false,
+        parser: Parser::Generic,
+    },
+    ServiceDef {
+        name: "Twitch",
+        hosts: &["twitch.tv"],
+        audio: false,
+        parser: Parser::Generic,
+    },
+    ServiceDef {
+        name: "Rutube",
+        hosts: &["rutube.ru"],
+        audio: false,
+        parser: Parser::Generic,
+    },
+    ServiceDef {
+        name: "VK",
+        hosts: &["vk.com", "vk.ru", "vkvideo.ru"],
+        audio: false,
+        parser: Parser::Generic,
+    },
+    ServiceDef {
+        name: "Dailymotion",
+        hosts: &["dailymotion.com", "dai.ly"],
+        audio: false,
+        parser: Parser::Generic,
+    },
+];
+
+pub struct Link {
+    /// URL passed to yt-dlp: rebuilt from validated IDs for YouTube, otherwise validated as is.
+    pub url: String,
+    /// Top-level folder: a service name or a yt-dlp template expression for unknown sites.
+    pub folder: String,
+    /// Audio-only by default (music services).
+    pub audio: bool,
+    /// `Some(true)` playlist / album, `Some(false)` single item, `None` unknown
+    /// (yt-dlp decides, templates adapt at runtime).
+    pub playlist: Option<bool>,
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+fn host_matches(host: &str, service_host: &str) -> bool {
+    host == service_host || host.ends_with(&format!(".{service_host}"))
+}
+
+/// The URL ends up inside a quoted shell argument, so only plain printable ASCII without
+/// shell-special characters is accepted (`%` additionally on Windows, where `cmd` expands it).
+fn is_safe_url(url: &str) -> bool {
+    url.len() <= 2048
+        && url.chars().all(|c| {
+            c.is_ascii_graphic()
+                && !matches!(
+                    c,
+                    '"' | '\'' | '`' | '\\' | '<' | '>' | '|' | '^' | ';' | '{' | '}' | '$' | '!'
+                )
+                && !(cfg!(windows) && c == '%')
+        })
+}
+
+/// Parses a YouTube / YouTube Music link and rebuilds a canonical URL from validated IDs.
+///
+/// * `watch?v=ID` (even with `&list=...`) is a single video/track.
+/// * `playlist?list=ID` and music `browse/ID` (albums) are playlists.
+fn parse_youtube(host: &str, path: &str, query: &str) -> Option<Link> {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let list = query_param(query, "list").filter(|v| valid_id(v));
+    let music = host == "music.youtube.com";
+
+    // (id kind, id): 0 = video, 1 = playlist, 2 = music browse (album)
+    let target: Option<(u8, String)> = if host == "youtu.be" {
+        segs.next()
+            .filter(|v| valid_id(v))
+            .map(|v| (0, v.to_string()))
+    } else {
+        match segs.next() {
+            Some("watch") => match query_param(query, "v").filter(|v| valid_id(v)) {
+                Some(v) => Some((0, v.to_string())),
+                None => list.map(|l| (1, l.to_string())),
+            },
+            Some("playlist") => list.map(|l| (1, l.to_string())),
+            Some("shorts" | "live" | "embed") => segs
+                .next()
+                .filter(|v| valid_id(v))
+                .map(|v| (0, v.to_string())),
+            Some("browse") if music => segs
+                .next()
+                .filter(|v| valid_id(v))
+                .map(|v| (2, v.to_string())),
+            _ => None,
+        }
+    };
+
+    let (kind, id) = target?;
+    let base = if music {
+        "https://music.youtube.com"
+    } else {
+        "https://www.youtube.com"
+    };
+
+    let (url, playlist) = match kind {
+        0 => (format!("{base}/watch?v={id}"), false),
+        1 => (format!("{base}/playlist?list={id}"), true),
+        _ => (format!("{base}/browse/{id}"), true),
+    };
+
+    Some(Link {
+        url,
+        folder: "YouTube".to_string(),
+        audio: music,
+        playlist: Some(playlist),
+    })
+}
+
+/// Parses a link to any service supported by yt-dlp.
+///
+/// Known services (see `SERVICES`) get a nice folder name and audio/video default.
+/// Unknown sites are passed to yt-dlp as is (after validation) and stored under
+/// their domain name; yt-dlp itself decides whether it supports them.
+pub fn parse_link(raw: &str) -> std::result::Result<Link, String> {
+    let raw = raw.trim();
+    let invalid = || format!("Unsupported or invalid link: {raw}");
+
+    let full = if raw.starts_with("https://") || raw.starts_with("http://") {
+        raw.to_string()
+    } else if raw.contains("://") {
+        return Err(invalid());
+    } else {
+        format!("https://{raw}")
+    };
+
+    if !is_safe_url(&full) {
+        return Err(invalid());
+    }
+
+    let rest = full
+        .strip_prefix("https://")
+        .or_else(|| full.strip_prefix("http://"))
+        .unwrap_or(&full);
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (loc, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (host, path) = loc.split_once('/').unwrap_or((loc, ""));
+    let host = host.to_ascii_lowercase();
+    let host = host.trim_start_matches("www.");
+
+    if !host.contains('.')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err(invalid());
+    }
+
+    let service = SERVICES
+        .iter()
+        .find(|s| s.hosts.iter().any(|h| host_matches(host, h)));
+
+    if let Some(def) = service {
+        if def.parser == Parser::YouTube {
+            return parse_youtube(host, path, query).ok_or_else(invalid);
+        }
+    }
+
+    Ok(Link {
+        url: full.split('#').next().unwrap_or(full.as_str()).to_string(),
+        folder: service
+            .map(|s| s.name.to_string())
+            .unwrap_or_else(|| "%(webpage_url_domain)s".to_string()),
+        audio: service.map(|s| s.audio).unwrap_or(false),
+        playlist: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Command building
+// ---------------------------------------------------------------------------
+
+/// Quotes a single shell argument (POSIX shells on Unix, double quotes on Windows).
+fn quote(s: &str) -> String {
+    if cfg!(windows) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Output template relative to `-P`; `/` is handled by yt-dlp on every platform.
+///
+/// Known single/playlist cases use explicit templates. When it is not known in advance
+/// whether the link is a playlist, the template adapts at runtime with yt-dlp's
+/// `%(field&replacement|default)s` syntax (the playlist folder and the track number
+/// appear only for playlist items).
+fn output_template(link: &Link, audio: bool) -> String {
+    let body = match (audio, link.playlist) {
+        // Artist/Track.ext
+        (true, Some(false)) => "%(artists.0,artist,uploader)s/%(title)s.%(ext)s",
+        // Artist/Album/01 - Track.ext
+        (true, Some(true)) => {
+            "%(album_artist,artists.0,artist,uploader)s/%(album,playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s"
+        }
+        (true, None) => {
+            "%(album_artist,artists.0,artist,uploader)s/%(playlist_title&{}/|)s%(playlist_index&{:02d} - |)s%(title)s.%(ext)s"
+        }
+        // Channel/Title [id].ext
+        (false, Some(false)) => "%(uploader,channel)s/%(title)s [%(id)s].%(ext)s",
+        // Channel/Playlist/01 - Title.ext
+        (false, Some(true)) => {
+            "%(playlist_uploader,uploader)s/%(playlist_title)s/%(playlist_index)02d - %(title)s.%(ext)s"
+        }
+        (false, None) => {
+            "%(uploader,channel,webpage_url_domain)s/%(playlist_title&{}/|)s%(playlist_index&{:02d} - |)s%(title)s [%(id)s].%(ext)s"
+        }
+    };
+
+    format!("{}/{}", link.folder, body)
+}
+
+pub fn build_download_cmd(
+    link: &Link,
+    audio: bool,
+    format: &str,
+    dir: &PathBuf,
+    embed_thumbnail: bool,
+) -> String {
+    let mut args: Vec<String> = vec![
+        "yt-dlp".into(),
+        "--no-progress".into(),
+        "--ignore-errors".into(),
+        "-P".into(),
+        quote(&dir.display().to_string()),
+        "-o".into(),
+        quote(&output_template(link, audio)),
+        // Print the final file paths so they can be reported back.
+        "--print".into(),
+        quote("after_move:filepath"),
+    ];
+
+    if cfg!(windows) {
+        args.push("--windows-filenames".into());
+    }
+
+    match link.playlist {
+        Some(true) => args.push("--yes-playlist".into()),
+        Some(false) => args.push("--no-playlist".into()),
+        None => {}
+    }
+
+    if audio {
+        args.extend(["-f".into(), quote("bestaudio/best"), "-x".into()]);
+        args.extend(["--audio-format".into(), format.to_string()]);
+        // WAV cannot hold tags or cover art.
+        if format != "wav" {
+            args.push("--embed-metadata".into());
+            if embed_thumbnail {
+                args.push("--embed-thumbnail".into());
+            }
+        }
+    } else {
+        // Default selection is already "best video + best audio";
+        // MKV can hold any codec combination (VP9/AV1 + Opus) without re-encoding.
+        args.extend(["--merge-output-format".into(), "mkv".into()]);
+        args.push("--embed-metadata".into());
+        args.push("--embed-chapters".into());
+    }
+
+    args.push(quote(&link.url));
+    args.join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+/// Last `n` non-empty lines; consecutive identical lines are collapsed into `line (xN)`.
+pub fn tail(text: &str, n: usize) -> String {
+    let mut lines: Vec<(String, usize)> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match lines.last_mut() {
+            Some((prev, count)) if prev.as_str() == line => *count += 1,
+            _ => lines.push((line.to_string(), 1)),
+        }
+    }
+
+    lines[lines.len().saturating_sub(n)..]
+        .iter()
+        .map(|(line, count)| {
+            if *count > 1 {
+                format!("{line} (x{count})")
+            } else {
+                line.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub const MUTAGEN_HINT: &str = "\nCover art embedding needs the Python module `mutagen`. Install: Arch \
+    `sudo pacman -S python-mutagen`, Debian/Ubuntu `sudo apt install python3-mutagen`, \
+    otherwise `python3 -m pip install --user mutagen`; \
+    if yt-dlp was installed with pipx: `pipx inject yt-dlp mutagen`.";
+
+pub fn tool_hint(exit_code: i16, stderr: &str) -> &'static str {
+    let err = stderr.to_lowercase();
+    let command_missing = exit_code == 127
+        || exit_code == 9009
+        || err.contains("not recognized")
+        || (err.contains("yt-dlp") && err.contains("not found"));
+
+    if command_missing {
+        warn!("yt-dlp seems to be missing (exit code {exit_code})");
+        "\nyt-dlp is not installed or not in PATH. Install: Arch `sudo pacman -S yt-dlp ffmpeg`, \
+         macOS `brew install yt-dlp ffmpeg`, Windows `winget install yt-dlp.yt-dlp Gyan.FFmpeg`."
+    } else if err.contains("mutagen") {
+        warn!("python module `mutagen` is missing (needed for cover art in opus/ogg/flac)");
+        MUTAGEN_HINT
+    } else if err.contains("ffmpeg") || err.contains("ffprobe") {
+        warn!("ffmpeg/ffprobe problem detected in yt-dlp output (exit code {exit_code})");
+        "\nffmpeg/ffprobe is required for audio extraction and merging. \
+         Install: Arch `sudo pacman -S ffmpeg`, macOS `brew install ffmpeg`, \
+         Windows `winget install Gyan.FFmpeg`."
+    } else {
+        ""
+    }
+}
+
+/// Does the failure look like something a newer yt-dlp may fix (broken extractor,
+/// changed signatures, outdated client)? Network errors, private or removed videos
+/// and similar are deliberately not matched.
+pub fn looks_broken(stderr: &str) -> bool {
+    let err = stderr.to_lowercase();
+    [
+        "unable to extract",
+        "please report this issue",
+        "using the latest version",
+        "nsig",
+        "signature extraction",
+        "http error 403",
+        "requested format is not available",
+    ]
+    .iter()
+    .any(|pattern| err.contains(pattern))
+}
+
+// ---------------------------------------------------------------------------
+// Tools: check and auto-install (yt-dlp, ffmpeg, mutagen)
+// ---------------------------------------------------------------------------
+
+/// External tools the skill depends on (bit flags).
+pub const TOOL_YTDLP: u8 = 1;
+/// ffmpeg + ffprobe: audio extraction, merging video and audio, metadata.
+pub const TOOL_FFMPEG: u8 = 2;
+/// Python module `mutagen`: cover art in opus/ogg/flac.
+pub const TOOL_MUTAGEN: u8 = 4;
+
+/// Tools known to be present (cached per process, so the check prompt appears rarely).
+static TOOLS_OK: AtomicU8 = AtomicU8::new(0);
+/// Tools whose automatic installation already failed or was declined in this session.
+static TOOLS_FAILED: AtomicU8 = AtomicU8::new(0);
+
+/// Formats whose cover art goes through `mutagen` (opus/ogg/flac).
+/// `best` is included because streaming services usually serve Opus.
+pub fn needs_mutagen(format: &str) -> bool {
+    matches!(format, "best" | "opus" | "vorbis" | "flac")
+}
+
+pub fn tool_names(bits: u8) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    if bits & TOOL_YTDLP != 0 {
+        names.push("yt-dlp");
+    }
+    if bits & TOOL_FFMPEG != 0 {
+        names.push("ffmpeg");
+    }
+    if bits & TOOL_MUTAGEN != 0 {
+        names.push("mutagen");
+    }
+    names.join(", ")
+}
+
+enum Probe {
+    /// yt-dlp runs; the value is the set of tools it can see.
+    Present(u8),
+    /// yt-dlp itself is not installed / not in PATH.
+    Missing,
+    /// Output could not be interpreted.
+    Unknown,
+}
+
+/// Interprets the output of `yt-dlp -v`, which lists the libraries and executables
+/// yt-dlp can actually use, however it was installed (pacman, pip, pipx, brew, binary).
+fn parse_probe(report: &str, exit_code: i16) -> Probe {
+    if report.contains("Optional libraries") || report.contains("yt-dlp version") {
+        let mut bits = TOOL_YTDLP;
+        if report.contains("mutagen-") {
+            bits |= TOOL_MUTAGEN;
+        }
+        let exe = report
+            .lines()
+            .find(|l| l.contains("exe versions:"))
+            .unwrap_or("");
+        if exe.contains("ffmpeg") && exe.contains("ffprobe") {
+            bits |= TOOL_FFMPEG;
+        }
+        return Probe::Present(bits);
+    }
+
+    let lower = report.to_lowercase();
+    if exit_code == 127
+        || exit_code == 9009
+        || lower.contains("not recognized")
+        || lower.contains("not found")
+        || lower.contains("no such file")
+    {
+        Probe::Missing
+    } else {
+        Probe::Unknown
+    }
+}
+
+/// Install commands for the missing tools on the current platform, each with the tools
+/// it provides. Every command goes through `Dialog::confirmed_script`, so the user sees it.
+///
+/// * Windows: winget (yt-dlp, ffmpeg) and `pip --user` (mutagen).
+/// * macOS: Homebrew (yt-dlp, ffmpeg) and `pip --user` (mutagen).
+/// * Linux: one script that picks the distro package manager: pacman (Arch),
+///   apt (Debian/Ubuntu) or dnf (Fedora), via `sudo`. If only mutagen is missing and
+///   yt-dlp lives in a pipx venv, `pipx inject` is tried first (a system package would
+///   not help it).
+fn install_steps(missing: u8) -> Vec<(u8, String)> {
+    let mut steps: Vec<(u8, String)> = Vec::new();
+
+    if cfg!(windows) {
+        let winget = |id: &str| {
+            format!(
+                "winget install --id {id} -e --silent --accept-source-agreements --accept-package-agreements"
+            )
+        };
+        if missing & TOOL_YTDLP != 0 {
+            steps.push((TOOL_YTDLP, winget("yt-dlp.yt-dlp")));
+        }
+        if missing & TOOL_FFMPEG != 0 {
+            steps.push((TOOL_FFMPEG, winget("Gyan.FFmpeg")));
+        }
+        if missing & TOOL_MUTAGEN != 0 {
+            steps.push((
+                TOOL_MUTAGEN,
+                "python -m pip install --user mutagen".to_string(),
+            ));
+        }
+    } else if cfg!(target_os = "macos") {
+        let mut pkgs: Vec<&str> = Vec::new();
+        if missing & TOOL_YTDLP != 0 {
+            pkgs.push("yt-dlp");
+        }
+        if missing & TOOL_FFMPEG != 0 {
+            pkgs.push("ffmpeg");
+        }
+        if !pkgs.is_empty() {
+            steps.push((
+                missing & (TOOL_YTDLP | TOOL_FFMPEG),
+                format!("brew install {}", pkgs.join(" ")),
+            ));
+        }
+        if missing & TOOL_MUTAGEN != 0 {
+            steps.push((
+                TOOL_MUTAGEN,
+                "python3 -m pip install --user --break-system-packages mutagen".to_string(),
+            ));
+        }
+    } else {
+        let pick = |ytdlp: &str, ffmpeg: &str, mutagen: &str| -> String {
+            let mut pkgs: Vec<&str> = Vec::new();
+            if missing & TOOL_YTDLP != 0 {
+                pkgs.push(ytdlp);
+            }
+            if missing & TOOL_FFMPEG != 0 {
+                pkgs.push(ffmpeg);
+            }
+            if missing & TOOL_MUTAGEN != 0 {
+                pkgs.push(mutagen);
+            }
+            pkgs.join(" ")
+        };
+
+        let pacman = pick("yt-dlp", "ffmpeg", "python-mutagen");
+        let apt = pick("yt-dlp", "ffmpeg", "python3-mutagen");
+        let dnf = pick("yt-dlp", "ffmpeg-free", "python3-mutagen");
+
+        let no_manager = if missing == TOOL_MUTAGEN {
+            // `--break-system-packages` only lifts the PEP 668 guard for the *user* site.
+            "python3 -m pip install --user --break-system-packages mutagen".to_string()
+        } else {
+            "echo 'No supported package manager found (pacman, apt-get, dnf)' >&2; false"
+                .to_string()
+        };
+
+        let distro = format!(
+            "if command -v pacman >/dev/null 2>&1; then sudo pacman -S --needed --noconfirm {pacman}; \
+             elif command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y {apt}; \
+             elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y {dnf}; \
+             else {no_manager}; fi"
+        );
+
+        let script = if missing == TOOL_MUTAGEN {
+            format!(
+                "if command -v pipx >/dev/null 2>&1 && pipx inject yt-dlp mutagen; then :; else {distro}; fi"
+            )
+        } else {
+            distro
+        };
+
+        steps.push((missing, script));
+    }
+
+    steps
+}
+
+pub struct Tools {
+    /// Tools that are usable now (cached knowledge + this check + fresh installs).
+    pub available: u8,
+    /// Tools installed automatically during this call.
+    pub installed: u8,
+}
+
+/// Makes sure the tools in `want` are usable, installing missing ones automatically.
+/// Never retries an installation that already failed (or was declined) in this session.
+pub async fn ensure_tools(tx: &Sender<Bytes>, want: u8) -> Result<Tools> {
+    let known = TOOLS_OK.load(AtomicOrdering::Relaxed);
+    if known & want == want {
+        return Ok(Tools {
+            available: known,
+            installed: 0,
+        });
+    }
+
+    info!("Checking tools (`yt-dlp -v`), need: {}", tool_names(want));
+    let outcome = Dialog::confirmed_script(tx, "yt-dlp -v".to_string(), CHECK_TIMEOUT)
+        .await
+        .inspect_err(|e| error!("Failed to run tools check: {e:?}"))?;
+
+    let Some(check) = outcome else {
+        warn!("Tools check was not confirmed or timed out, assuming everything is present");
+        return Ok(Tools {
+            available: known | want,
+            installed: 0,
+        });
+    };
+
+    let report = format!("{}\n{}", check.stdout, check.stderr);
+    let present = match parse_probe(&report, check.exit_code) {
+        Probe::Present(bits) => {
+            info!("Tools found: {}", tool_names(bits));
+            bits
+        }
+        Probe::Missing => {
+            warn!("yt-dlp was not found (exit code {})", check.exit_code);
+            0
+        }
+        Probe::Unknown => {
+            warn!(
+                "Cannot interpret `yt-dlp -v` output (exit code {}), skipping check:\n{}",
+                check.exit_code,
+                tail(&report, 3)
+            );
+            return Ok(Tools {
+                available: known | want,
+                installed: 0,
+            });
+        }
+    };
+
+    TOOLS_OK.fetch_or(present, AtomicOrdering::Relaxed);
+    let mut available = known | present;
+
+    let failed = TOOLS_FAILED.load(AtomicOrdering::Relaxed);
+    let missing = want & !available & !failed;
+    if missing == 0 {
+        if want & !available != 0 {
+            warn!(
+                "Still missing (earlier install failed): {}",
+                tool_names(want & !available)
+            );
+        }
+        return Ok(Tools {
+            available,
+            installed: 0,
+        });
+    }
+
+    warn!("Missing tools: {}", tool_names(missing));
+
+    let mut installed = 0u8;
+    for (bits, cmd) in install_steps(missing) {
+        info!("Installing {}: {cmd}", tool_names(bits));
+        let outcome = Dialog::confirmed_script(tx, cmd, INSTALL_TIMEOUT)
+            .await
+            .inspect_err(|e| error!("Failed to run installer for {}: {e:?}", tool_names(bits)))?;
+
+        match outcome {
+            Some(result) if result.success => {
+                info!(
+                    "Installed {}: {}",
+                    tool_names(bits),
+                    tail(&result.stdout, 2)
+                );
+                installed |= bits;
+                available |= bits;
+                TOOLS_OK.fetch_or(bits, AtomicOrdering::Relaxed);
+            }
+            Some(result) => {
+                error!(
+                    "Installing {} failed (exit code {}):\n{}",
+                    tool_names(bits),
+                    result.exit_code,
+                    tail(&result.stderr, 5)
+                );
+                TOOLS_FAILED.fetch_or(bits, AtomicOrdering::Relaxed);
+            }
+            None => {
+                warn!(
+                    "Installing {} was not confirmed or timed out",
+                    tool_names(bits)
+                );
+                TOOLS_FAILED.fetch_or(bits, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
+    Ok(Tools {
+        available,
+        installed,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Automatic yt-dlp update
+// ---------------------------------------------------------------------------
+
+pub enum UpdateOutcome {
+    /// A newer version was installed: retrying the download makes sense.
+    Updated,
+    /// Already on the latest version: an update will not help.
+    AlreadyLatest,
+    /// An update was attempted recently, not repeating it yet.
+    Skipped,
+    /// The update did not work (reason inside).
+    Failed(String),
+}
+
+static LAST_UPDATE_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn looks_up_to_date(lower: &str) -> bool {
+    [
+        "up to date",
+        "up-to-date",
+        "nothing to do",
+        "already at latest",
+        "already installed",
+        "0 upgraded",
+        "no available upgrade",
+        "no newer package",
+        "no applicable upgrade",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+/// Judges the output of an update command; the exit code is not reliable here
+/// (`yt-dlp -U` may print an error and still exit with 0).
+fn classify_update(out: &str) -> Option<UpdateOutcome> {
+    let lower = out.to_lowercase();
+    if lower.contains("updated yt-dlp") {
+        Some(UpdateOutcome::Updated)
+    } else if looks_up_to_date(&lower) {
+        Some(UpdateOutcome::AlreadyLatest)
+    } else {
+        None
+    }
+}
+
+/// Update command for installs that cannot update themselves (package manager / pipx).
+///
+/// Arch uses `pacman -Sy <pkg>`: it refreshes the package database and upgrades only
+/// yt-dlp. Arch discourages partial upgrades in general; replace it with `-Syu` if you
+/// prefer a full system upgrade here.
+fn fallback_update_cmd() -> &'static str {
+    if cfg!(windows) {
+        "winget upgrade --id yt-dlp.yt-dlp -e --silent --accept-source-agreements --accept-package-agreements"
+    } else if cfg!(target_os = "macos") {
+        "brew upgrade yt-dlp"
+    } else {
+        "if command -v pipx >/dev/null 2>&1 && pipx list --short 2>/dev/null | grep -q '^yt-dlp '; then pipx upgrade yt-dlp; \
+         elif command -v pacman >/dev/null 2>&1; then sudo pacman -Sy --needed --noconfirm yt-dlp; \
+         elif command -v apt-get >/dev/null 2>&1; then sudo apt-get update && sudo apt-get install -y --only-upgrade yt-dlp; \
+         elif command -v dnf >/dev/null 2>&1; then sudo dnf upgrade -y yt-dlp; \
+         else echo 'No supported package manager found (pipx, pacman, apt-get, dnf)' >&2; false; fi"
+    }
+}
+
+/// Updates yt-dlp: first its built-in updater (standalone binary), then the platform
+/// fallback (pipx / package manager). Attempts are rate-limited by a cooldown.
+pub async fn update_ytdlp(tx: &Sender<Bytes>) -> Result<UpdateOutcome> {
+    let now = now_secs();
+    let last = LAST_UPDATE_ATTEMPT.load(AtomicOrdering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < UPDATE_COOLDOWN_SECS {
+        info!("Update was attempted recently, skipping");
+        return Ok(UpdateOutcome::Skipped);
+    }
+    LAST_UPDATE_ATTEMPT.store(now, AtomicOrdering::Relaxed);
+
+    // 1. Built-in self-update (works for the standalone binary).
+    let cmd = "yt-dlp --update-to stable".to_string();
+    info!("Updating yt-dlp, step 1 (self-update): {cmd}");
+    let outcome = Dialog::confirmed_script(tx, cmd, UPDATE_TIMEOUT)
+        .await
+        .inspect_err(|e| error!("Failed to run self-update: {e:?}"))?;
+
+    let Some(first) = outcome else {
+        warn!("Self-update was not confirmed or timed out");
+        return Ok(UpdateOutcome::Failed(
+            "the update command was not confirmed or timed out".to_string(),
+        ));
+    };
+
+    let out = format!("{}\n{}", first.stdout, first.stderr);
+    if let Some(result) = classify_update(&out) {
+        info!("Self-update finished: {}", tail(&first.stdout, 2));
+        return Ok(result);
+    }
+
+    warn!(
+        "Self-update is not possible (exit code {}), trying the package manager. Output:\n{}",
+        first.exit_code,
+        tail(&out, 3)
+    );
+
+    // 2. Fallback for managed installs (pipx / package manager).
+    let fallback = fallback_update_cmd();
+    info!("Updating yt-dlp, step 2 (fallback): {fallback}");
+    let outcome = Dialog::confirmed_script(tx, fallback.to_string(), UPDATE_TIMEOUT)
+        .await
+        .inspect_err(|e| error!("Failed to run update fallback: {e:?}"))?;
+
+    let Some(second) = outcome else {
+        warn!("Update fallback was not confirmed or timed out");
+        return Ok(UpdateOutcome::Failed(
+            "the update command was not confirmed or timed out".to_string(),
+        ));
+    };
+
+    let out = format!("{}\n{}", second.stdout, second.stderr);
+    if second.success {
+        info!("Update fallback finished: {}", tail(&second.stdout, 2));
+        return Ok(classify_update(&out).unwrap_or(UpdateOutcome::Updated));
+    }
+
+    error!(
+        "Update failed. self-update: {} | fallback (exit {}): {}",
+        tail(&first.stderr, 2),
+        second.exit_code,
+        tail(&second.stderr, 3)
+    );
+    Ok(UpdateOutcome::Failed(format!(
+        "{} | {}",
+        tail(&first.stderr, 1),
+        tail(&second.stderr, 2)
+    )))
+}
