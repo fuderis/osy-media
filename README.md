@@ -2,14 +2,14 @@
   <img src="https://raw.githubusercontent.com/fuderis/osy-kernel/main/assets/logo.png" alt="Logo" width="80" />
 </p>
 
-<h1 align="center">Osy Music Agent</h1>
+<h1 align="center">Osy Media Agent</h1>
 <p align="center">
   <strong>Agent for Osy Kernel</strong><br>
 </p>
 
 ## Overview
 
-**Osy Music** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing its tools to the orchestrator over local IPC.
+**Osy Media** is a specialized modular agent for the **[Osy Kernel](https://github.com/fuderis/osy-kernel)** ecosystem, providing its tools to the orchestrator over local IPC.
 
 The template ships with four example tools (`hello`, `progress`, `confirm_demo`, `where`) in `src/skills/test.rs`:
 replace them with your own. See [docs/agent-guide.md](https://github.com/fuderis/osy-kernel/blob/main/docs/agent-guide.md).
@@ -31,14 +31,14 @@ ensuring consistent types, optimal binary size, and unified dependencies while k
 
 ```bash
 cd .../osy/agents
-git clone https://github.com/fuderis/osy-music.git music
+git clone https://github.com/fuderis/osy-media.git media
 ```
 
 2. Navigate back to root and run the installation command:
 
 ```bash
 cd ..
-make install-agent music
+make install-agent media
 ```
 
 or install all agents located in the `agents/` folder at once:

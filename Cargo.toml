@@ -14,9 +14,9 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 [package]
-name = "osy-music"
-description = "Local music library management agent."
-version = "0.1.0"
+name = "osy-media"
+description = "Local media library management agent."
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
