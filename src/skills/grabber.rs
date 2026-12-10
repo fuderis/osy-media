@@ -56,7 +56,7 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
         Err(msg) => {
             warn!("Rejected link: {msg}");
             info!("{msg}");
-            tx.send(Event::Answer(msg).into()).await?;
+            event!(Answer(msg))?;
             return Ok(());
         }
     };
@@ -77,7 +77,7 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
             ytdlp::AUDIO_FORMATS.join(", ")
         );
         info!("{msg}");
-        tx.send(Event::Answer(msg).into()).await?;
+        event!(Answer(msg))?;
         return Ok(());
     }
 
@@ -185,7 +185,7 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
             } else {
                 format!("Found {count} item(s), downloading one by one.")
             };
-            tx.send(Event::Thinking(intro).into()).await?;
+            event!(Thinking(intro))?;
             tokio::time::sleep(STAGE_DELAY).await;
 
             let mut consecutive_failures = 0usize;
@@ -233,7 +233,7 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
                         let (done, count) = manifest.counts();
                         let stage = format!("[{done}/{count}] {}", manifest.title(index));
                         info!("{stage}");
-                        tx.send(Event::Thinking(stage).into()).await?;
+                        event!(Thinking(stage))?;
                         tokio::time::sleep(STAGE_DELAY).await;
                     }
 
@@ -350,7 +350,7 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
     msg.push_str(resume_hint);
 
     info!("{msg}");
-    tx.send(Event::Answer(msg).into()).await?;
+    event!(Answer(msg))?;
     Ok(())
 }
 
@@ -371,9 +371,12 @@ async fn run_chunk(tx: &Sender<Bytes>, cmd: &str) -> Result<ChunkOutcome> {
             ytdlp::CHUNK_TIMEOUT
         );
 
-        let outcome = Dialog::confirmed_script(tx, cmd.to_string(), ytdlp::CHUNK_TIMEOUT)
-            .await
-            .inspect_err(|e| error!("Failed to run script: {e:?}"))?;
+        let outcome = event!(
+            Dialog::silent_script(Shell, cmd.to_string()),
+            ytdlp::CHUNK_TIMEOUT,
+            CommandResult
+        )
+        .inspect_err(|e| error!("Failed to run script: {e:?}"))?;
 
         let Some(result) = outcome else {
             warn!("No result (command was not confirmed or timed out)");

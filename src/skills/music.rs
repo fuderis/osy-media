@@ -84,7 +84,7 @@ pub async fn handle_search(tx: Sender<Bytes>, query: ToolQuery<SearchAction>) ->
     };
 
     info!("{msg}");
-    tx.send(Event::Answer(msg).into()).await?;
+    event!(Answer(msg))?;
 
     Ok(())
 }
@@ -101,7 +101,7 @@ pub async fn handle_play(tx: Sender<Bytes>, query: ToolQuery<SearchAction>) -> R
     if tracks.is_empty() {
         let msg = format!("No matching music was found.");
         info!("{msg}");
-        tx.send(Event::Answer(msg).into()).await?;
+        event!(Answer(msg))?;
         return Ok(());
     }
 
@@ -115,7 +115,7 @@ pub async fn handle_play(tx: Sender<Bytes>, query: ToolQuery<SearchAction>) -> R
     );
 
     info!("{msg}");
-    tx.send(Event::Answer(msg).into()).await?;
+    event!(Answer(msg))?;
 
     Ok(())
 }

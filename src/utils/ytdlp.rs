@@ -609,7 +609,7 @@ fn parse_probe(report: &str, exit_code: i16) -> Probe {
 }
 
 /// Install commands for the missing tools on the current platform, each with the tools
-/// it provides. Every command goes through `Dialog::confirmed_script`, so the user sees it.
+/// it provides. Every command goes through `Dialog::silent_script`, so the user sees it.
 ///
 /// * Windows: winget (yt-dlp, ffmpeg) and `pip --user` (mutagen).
 /// * macOS: Homebrew (yt-dlp, ffmpeg) and `pip --user` (mutagen).
@@ -725,9 +725,12 @@ pub async fn ensure_tools(tx: &Sender<Bytes>, want: u8) -> Result<Tools> {
     }
 
     info!("Checking tools (`yt-dlp -v`), need: {}", tool_names(want));
-    let outcome = Dialog::confirmed_script(tx, "yt-dlp -v".to_string(), CHECK_TIMEOUT)
-        .await
-        .inspect_err(|e| error!("Failed to run tools check: {e:?}"))?;
+    let outcome = event!(
+        Dialog::silent_script(Shell, "yt-dlp -v".to_string()),
+        CHECK_TIMEOUT,
+        CommandResult
+    )
+    .inspect_err(|e| error!("Failed to run tools check: {e:?}"))?;
 
     let Some(check) = outcome else {
         warn!("Tools check was not confirmed or timed out, assuming everything is present");
@@ -783,9 +786,12 @@ pub async fn ensure_tools(tx: &Sender<Bytes>, want: u8) -> Result<Tools> {
     let mut installed = 0u8;
     for (bits, cmd) in install_steps(missing) {
         info!("Installing {}: {cmd}", tool_names(bits));
-        let outcome = Dialog::confirmed_script(tx, cmd, INSTALL_TIMEOUT)
-            .await
-            .inspect_err(|e| error!("Failed to run installer for {}: {e:?}", tool_names(bits)))?;
+        let outcome = event!(
+            Dialog::silent_script(Shell, cmd),
+            INSTALL_TIMEOUT,
+            CommandResult
+        )
+        .inspect_err(|e| error!("Failed to run installer for {}: {e:?}", tool_names(bits)))?;
 
         match outcome {
             Some(result) if result.success => {
@@ -909,9 +915,12 @@ pub async fn update_ytdlp(tx: &Sender<Bytes>) -> Result<UpdateOutcome> {
     // 1. Built-in self-update (works for the standalone binary).
     let cmd = "yt-dlp --update-to stable".to_string();
     info!("Updating yt-dlp, step 1 (self-update): {cmd}");
-    let outcome = Dialog::confirmed_script(tx, cmd, UPDATE_TIMEOUT)
-        .await
-        .inspect_err(|e| error!("Failed to run self-update: {e:?}"))?;
+    let outcome = event!(
+        Dialog::silent_script(Shell, cmd),
+        UPDATE_TIMEOUT,
+        CommandResult
+    )
+    .inspect_err(|e| error!("Failed to run self-update: {e:?}"))?;
 
     let Some(first) = outcome else {
         warn!("Self-update was not confirmed or timed out");
@@ -935,9 +944,12 @@ pub async fn update_ytdlp(tx: &Sender<Bytes>) -> Result<UpdateOutcome> {
     // 2. Fallback for managed installs (pipx / package manager).
     let fallback = fallback_update_cmd();
     info!("Updating yt-dlp, step 2 (fallback): {fallback}");
-    let outcome = Dialog::confirmed_script(tx, fallback.to_string(), UPDATE_TIMEOUT)
-        .await
-        .inspect_err(|e| error!("Failed to run update fallback: {e:?}"))?;
+    let outcome = event!(
+        Dialog::silent_script(Shell, fallback.to_string()),
+        UPDATE_TIMEOUT,
+        CommandResult
+    )
+    .inspect_err(|e| error!("Failed to run update fallback: {e:?}"))?;
 
     let Some(second) = outcome else {
         warn!("Update fallback was not confirmed or timed out");
@@ -1219,9 +1231,12 @@ pub async fn prepare_manifest(
     // 2. List the items (fast, nothing is downloaded).
     let cmd = build_list_cmd(link);
     info!("Listing items: {cmd}");
-    let outcome = Dialog::confirmed_script(tx, cmd, LIST_TIMEOUT)
-        .await
-        .inspect_err(|e| error!("Failed to run the listing command: {e:?}"))?;
+    let outcome = event!(
+        Dialog::silent_script(Shell, cmd),
+        LIST_TIMEOUT,
+        CommandResult
+    )
+    .inspect_err(|e| error!("Failed to run the listing command: {e:?}"))?;
 
     let Some(result) = outcome else {
         warn!("Listing was not confirmed or timed out, downloading without a manifest");
