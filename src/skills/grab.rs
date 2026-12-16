@@ -1,3 +1,5 @@
+//! Media content grabber from YouTube, YouTube Music, SoundCloud, Bandcamp, Vimeo, Twitch, VK video and other sites supported by yt-dlp.
+
 use crate::{
     prelude::*,
     utils::ytdlp::{self, UpdateOutcome},
@@ -8,7 +10,7 @@ use std::path::PathBuf;
 
 /// Stop a playlist after this many items in a row failed completely
 /// (most likely the network is down). Run the same request again to resume.
-const MAX_CONSECUTIVE_FAILURES: usize = 2;
+const MAX_CONSECUTIVE_FAILURES: usize = 4;
 const STAGE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Deserialize, Schema)]
@@ -152,6 +154,10 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
     match prepared {
         // --- One plain command -------------------------------------------------------
         None => {
+            // The timeout depends on the duration, so it has to be known before the download.
+            let duration = ytdlp::probe_duration(&tx, &link).await?;
+            let timeout = ytdlp::chunk_timeout(duration, audio);
+
             let cmd = ytdlp::build_download_cmd(
                 &link,
                 audio,
@@ -161,7 +167,7 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
                 embed_thumbnail,
                 None,
             );
-            let out = run_chunk(&tx, &cmd).await?;
+            let out = run_chunk(&tx, &cmd, timeout).await?;
 
             files.extend(out.saved.iter().map(|(_, path)| path.clone()));
             single_ok = out.success;
@@ -209,7 +215,9 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
                         embed_thumbnail,
                         Some(&spec),
                     );
-                    let out = run_chunk(&tx, &cmd).await?;
+                    // Recomputed on every pass: `remaining` shrinks as items get saved.
+                    let timeout = ytdlp::chunk_timeout(manifest.duration_of(&remaining), audio);
+                    let out = run_chunk(&tx, &cmd, timeout).await?;
                     for note in out.notes {
                         add_note(&mut notes, note);
                     }
@@ -354,11 +362,11 @@ pub async fn handle_download(tx: Sender<Bytes>, query: ToolQuery<DownloadAction>
     Ok(())
 }
 
-/// Runs one yt-dlp command. Timeouts and temporary errors are retried (up to
-/// `MAX_ATTEMPTS`); if the error looks like a broken/outdated yt-dlp, it is updated once
-/// and the command is repeated. Returns as soon as something was saved, so the caller
-/// can record the progress.
-async fn run_chunk(tx: &Sender<Bytes>, cmd: &str) -> Result<ChunkOutcome> {
+/// Runs one yt-dlp command with the given timeout (see `ytdlp::chunk_timeout`).
+/// Timeouts and temporary errors are retried (up to `MAX_ATTEMPTS`); if the error looks
+/// like a broken/outdated yt-dlp, it is updated once and the command is repeated.
+/// Returns as soon as something was saved, so the caller can record the progress.
+async fn run_chunk(tx: &Sender<Bytes>, cmd: &str, timeout: Duration) -> Result<ChunkOutcome> {
     let mut notes: Vec<String> = Vec::new();
     let mut tried_update = false;
     let mut attempt = 0u32;
@@ -366,17 +374,16 @@ async fn run_chunk(tx: &Sender<Bytes>, cmd: &str) -> Result<ChunkOutcome> {
     loop {
         attempt += 1;
         info!(
-            "Running (attempt {attempt}/{}, timeout {:?}): {cmd}",
-            ytdlp::MAX_ATTEMPTS,
-            ytdlp::CHUNK_TIMEOUT
+            "Running (attempt {attempt}/{}, timeout {timeout:?}): {cmd}",
+            ytdlp::MAX_ATTEMPTS
         );
 
         let outcome = event!(
             Dialog::silent_script(Shell, cmd.to_string()),
-            ytdlp::CHUNK_TIMEOUT,
+            timeout,
             CommandResult
         )
-        .inspect_err(|e| error!("Failed to run script: {e:?}"))?;
+        .inspect_err(|e| error!("Failed to run script: {e}"))?;
 
         let Some(result) = outcome else {
             warn!("No result (command was not confirmed or timed out)");

@@ -1,3 +1,5 @@
+//! Local music library management tools (search/play).
+
 use crate::prelude::*;
 
 use anylm::Schema;

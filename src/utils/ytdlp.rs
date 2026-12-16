@@ -9,9 +9,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Timeout of ONE yt-dlp command. Playlists are split into small commands (see `CHUNK_SIZE`),
-/// so this only has to cover a single track / chunk, not a whole album.
+/// Minimal timeout of ONE yt-dlp command; also used when the duration is unknown.
+/// The real timeout is computed from the duration of the media, see `chunk_timeout`.
 pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(60 * 15);
+/// Upper bound of the timeout (very long recordings / streams).
+const CHUNK_TIMEOUT_MAX: Duration = Duration::from_secs(60 * 60 * 12);
+/// timeout = base + duration * factor. Audio: download + extraction/tags;
+/// video: download of two streams + merge. Tune to your connection.
+const AUDIO_BASE_SECS: f64 = 60.0 * 5.0;
+const AUDIO_FACTOR: f64 = 0.5;
+const VIDEO_BASE_SECS: f64 = 60.0 * 10.0;
+const VIDEO_FACTOR: f64 = 1.0;
 /// Timeout of the quick playlist listing command.
 const LIST_TIMEOUT: Duration = Duration::from_secs(60 * 3);
 /// Tracks per yt-dlp command. 1 = every track is its own command: finest progress and retries.
@@ -35,6 +43,30 @@ const UPDATE_COOLDOWN_SECS: u64 = 60 * 60;
 pub const AUDIO_FORMATS: &[&str] = &[
     "best", "flac", "wav", "alac", "opus", "m4a", "aac", "vorbis", "mp3",
 ];
+
+/// Timeout of one command for the given total duration in seconds (0 = unknown).
+/// Never below `CHUNK_TIMEOUT` and never above `CHUNK_TIMEOUT_MAX`.
+pub fn chunk_timeout(duration_secs: u64, audio: bool) -> Duration {
+    if duration_secs == 0 {
+        return CHUNK_TIMEOUT;
+    }
+    let (base, factor) = if audio {
+        (AUDIO_BASE_SECS, AUDIO_FACTOR)
+    } else {
+        (VIDEO_BASE_SECS, VIDEO_FACTOR)
+    };
+    Duration::from_secs((base + duration_secs as f64 * factor) as u64)
+        .clamp(CHUNK_TIMEOUT, CHUNK_TIMEOUT_MAX)
+}
+
+/// `"123.0"` -> 123; `"NA"`, `"0"`, empty -> None.
+fn parse_duration(s: &str) -> Option<u64> {
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| d.ceil() as u64)
+}
 
 // ---------------------------------------------------------------------------
 // Services
@@ -399,7 +431,8 @@ pub fn build_download_cmd(
 }
 
 /// Quick command that only lists the items of a link (no download): one
-/// `<id>\t<title>` line per entry, in playlist order.
+/// `<id>\t<duration>\t<title>` line per entry, in playlist order. The duration goes before
+/// the title because a title may contain anything. Unknown duration is printed as `0`.
 pub fn build_list_cmd(link: &Link) -> String {
     let mut args: Vec<String> = vec![
         "yt-dlp".into(),
@@ -407,7 +440,7 @@ pub fn build_list_cmd(link: &Link) -> String {
         "--no-warnings".into(),
         "--ignore-errors".into(),
         "--print".into(),
-        quote("%(id)s\t%(title)s"),
+        quote("%(id)s\t%(duration|0)s\t%(title)s"),
     ];
 
     match link.playlist {
@@ -418,6 +451,47 @@ pub fn build_list_cmd(link: &Link) -> String {
 
     args.push(quote(&link.url));
     args.join(" ")
+}
+
+/// Quick command that prints only the duration (seconds) of every item of a link,
+/// nothing is downloaded: one line per item, `0` if unknown.
+pub fn build_probe_cmd(link: &Link) -> String {
+    let mut args: Vec<String> = vec![
+        "yt-dlp".into(),
+        "--skip-download".into(),
+        "--no-warnings".into(),
+        "--ignore-errors".into(),
+        "--print".into(),
+        quote("%(duration|0)s"),
+    ];
+
+    match link.playlist {
+        Some(true) => args.push("--yes-playlist".into()),
+        Some(false) => args.push("--no-playlist".into()),
+        None => {}
+    }
+
+    args.push(quote(&link.url));
+    args.join(" ")
+}
+
+/// Total duration in seconds of everything the link points to (one item for a single
+/// video/track). 0 = unknown or the probe failed: the caller then uses the default timeout.
+pub async fn probe_duration(tx: &Sender<Bytes>, link: &Link) -> Result<u64> {
+    let cmd = build_probe_cmd(link);
+    info!("Probing duration: {cmd}");
+    let outcome = event!(
+        Dialog::silent_script(Shell, cmd),
+        LIST_TIMEOUT,
+        CommandResult
+    )
+    .inspect_err(|e| error!("Failed to run the duration probe: {e:?}"))?;
+
+    let secs: u64 = outcome
+        .map(|r| r.stdout.lines().filter_map(parse_duration).sum())
+        .unwrap_or(0);
+    info!("Duration: {secs}s");
+    Ok(secs)
 }
 
 /// Parses the lines printed by `build_download_cmd`: `(playlist index or 0, file path)`.
@@ -1015,10 +1089,13 @@ pub struct Entry {
     pub status: Status,
     /// Saved file (empty if yt-dlp found it already downloaded).
     pub file: String,
+    /// Duration in seconds, 0 = unknown.
+    pub duration: u64,
 }
 
 /// Plain-text list of everything a playlist download consists of and what is already done.
-/// Stored in the cache folder, one line per item: `status \t index \t id \t file \t title`.
+/// Stored in the cache folder: a `#v2` marker line, a `#url` line, then one line per item:
+/// `status \t index \t duration \t id \t file \t title`.
 /// It is rewritten after every finished item, so a restart or a repeated request
 /// continues exactly where the previous run stopped.
 pub struct Manifest {
@@ -1061,6 +1138,11 @@ impl Manifest {
 
     fn load(path: PathBuf) -> Option<Manifest> {
         let text = std::fs::read_to_string(&path).ok()?;
+        // The old format (without durations) is not read: the playlist is listed again.
+        if !text.starts_with("#v2") {
+            return None;
+        }
+
         let mut url = None;
         let mut entries = Vec::new();
 
@@ -1073,9 +1155,10 @@ impl Manifest {
                 continue;
             }
 
-            let mut parts = line.splitn(5, '\t');
+            let mut parts = line.splitn(6, '\t');
             let status = Status::parse(parts.next()?);
             let index: usize = parts.next()?.parse().ok()?;
+            let duration: u64 = parts.next()?.parse().ok()?;
             let id = parts.next()?.to_string();
             let file = parts.next()?.to_string();
             let title = parts.next().unwrap_or("").to_string();
@@ -1085,6 +1168,7 @@ impl Manifest {
                 title,
                 status,
                 file,
+                duration,
             });
         }
 
@@ -1095,7 +1179,8 @@ impl Manifest {
         })
     }
 
-    /// Builds a manifest from the output of `build_list_cmd` (`<id>\t<title>` per line).
+    /// Builds a manifest from the output of `build_list_cmd`
+    /// (`<id>\t<duration>\t<title>` per line).
     fn from_listing(path: PathBuf, url: &str, stdout: &str) -> Manifest {
         let entries = stdout
             .lines()
@@ -1103,13 +1188,17 @@ impl Manifest {
             .filter(|l| !l.trim().is_empty())
             .enumerate()
             .map(|(i, line)| {
-                let (id, title) = line.split_once('\t').unwrap_or((line, ""));
+                let mut parts = line.splitn(3, '\t');
+                let id = parts.next().unwrap_or("");
+                let duration = parts.next().and_then(parse_duration).unwrap_or(0);
+                let title = parts.next().unwrap_or("");
                 Entry {
                     index: i + 1,
                     id: id.trim().to_string(),
                     title: title.trim().to_string(),
                     status: Status::Todo,
                     file: String::new(),
+                    duration,
                 }
             })
             .collect();
@@ -1126,12 +1215,13 @@ impl Manifest {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut out = format!("#url\t{}\n", one_line(&self.url));
+        let mut out = format!("#v2\n#url\t{}\n", one_line(&self.url));
         for e in &self.entries {
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
                 e.status.as_str(),
                 e.index,
+                e.duration,
                 one_line(&e.id),
                 one_line(&e.file),
                 one_line(&e.title)
@@ -1176,6 +1266,15 @@ impl Manifest {
             .find(|e| e.index == index)
             .map(|e| e.title.as_str())
             .unwrap_or("")
+    }
+
+    /// Total duration in seconds of the given items (0 = unknown).
+    pub fn duration_of(&self, indices: &[usize]) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| indices.contains(&e.index))
+            .map(|e| e.duration)
+            .sum()
     }
 
     pub fn mark_done(&mut self, index: usize, file: &str) {
