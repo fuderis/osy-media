@@ -16,7 +16,7 @@
 [package]
 name = "osy-media"
 description = "Local media library management agent."
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 
 [dependencies]
