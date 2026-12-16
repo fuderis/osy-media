@@ -1,6 +1,7 @@
 //! Agent health handling (`ping`, `refresh`).
 
 use crate::prelude::*;
+use atoman::ConfigExt;
 
 /// API: Handles server ping.
 #[log()]
