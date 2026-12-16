@@ -1,3 +1,5 @@
+//! Agent health handling (`ping`, `refresh`).
+
 use crate::prelude::*;
 
 /// API: Handles server ping.

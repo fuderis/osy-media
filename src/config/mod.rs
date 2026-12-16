@@ -1,3 +1,5 @@
+//! Agent configuration module.
+
 use crate::prelude::*;
 
 /// Agent configuration.

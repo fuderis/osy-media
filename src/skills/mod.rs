@@ -1,4 +1,6 @@
-pub mod grabber;
+//! Agent skills module.
+
+pub mod grab;
 pub mod music;
 
 use crate::prelude::*;
@@ -29,7 +31,7 @@ pub enum SkillKind {
     )]
     Music,
 
-    /// Downloads video and audio from online services (YouTube, SoundCloud, Bandcamp, Vimeo, Twitch, VK video, etc.): single videos/tracks, playlists and albums.
+    /// Downloads video and audio from online services (YouTube, SoundCloud, Bandcamp, Vimeo, Twitch, VK video, etc.).
     #[skill(
         prompt = "Audio is saved into the music folder, video into the videos folder. \
         By default music services (YouTube Music, SoundCloud, Bandcamp, Mixcloud) are downloaded as audio and everything else as video. \
@@ -42,5 +44,5 @@ pub enum SkillKind {
         name = "download",
         description = "Downloads a video, track, playlist or album from a link (YouTube, YouTube Music, SoundCloud, Bandcamp, Vimeo, Twitch, VK video and other sites supported by yt-dlp). Accepts full and short links."
     )]
-    Grabber,
+    Grab,
 }
